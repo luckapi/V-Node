@@ -1,0 +1,5 @@
+--- a/dgram/router.go
++++ b/dgram/router.go
+@@ -232 +232 @@ func (r *Router) deliver(id uint32, payload []byte) {
+-	sz := len(payload)
++	sz := max(1, len(payload))

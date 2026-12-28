@@ -1,0 +1,41 @@
+# Binaries
+/xboard-node
+/xboard-node-linux-*
+*.exe
+
+# Config files (may contain secrets)
+config.yml
+
+# Generated sing-box config
+singbox.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+config.json
+benchmark/
+third_party
+bench-results
+internal/kernel/singbox/config_bench_test.go
+internal/kernel/xray/config_bench_test.go
+internal/service/service_bench_test.go
+internal/tracker/tracker_bench_test.go
+cmd/vnode-bench-compare
+cmd/vnode-bench
+.env
+/vnode
+/vctl
+/vnode-linux-*
+/vctl-linux-*
+
+# Keep local README and project notes out of the public repository.
+/*.md

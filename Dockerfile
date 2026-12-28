@@ -1,0 +1,55 @@
+# Build stage
+FROM golang:1.27-alpine AS builder
+
+RUN apk add --no-cache git patch
+
+WORKDIR /build
+
+COPY go.mod go.sum ./
+COPY scripts ./scripts
+RUN GO111MODULE=off go run scripts/prepare-kernels.go
+RUN go mod download
+
+COPY . .
+
+ARG VERSION
+RUN CGO_ENABLED=0 go build -ldflags "-s -w \
+    -X main.version=${VERSION:-$(cat VERSION)} \
+    -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    -tags "with_quic with_utls with_wireguard with_acme with_clash_api" \
+    -o vnode ./cmd/vnode
+RUN CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION:-$(cat VERSION)}" -o vctl ./cmd/vctl
+
+# Runtime stage — sing-box & xray-core are embedded as Go libraries
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata
+
+COPY --from=builder /build/vnode /build/vctl /usr/local/bin/
+RUN ln -s vnode /usr/local/bin/xboard-node && ln -s vctl /usr/local/bin/xbctl
+
+RUN mkdir -p /etc/vnode
+
+WORKDIR /etc/vnode
+
+# Config can be provided via file mount OR environment variables.
+# Env var mode (no config file needed):
+#   docker run -d --network=host \
+#     -e apiHost=https://panel.example.com \
+#     -e apiKey=YOUR_TOKEN \
+#     -e nodeID=1 \
+#     vnode:local
+#
+# Supported env vars:
+#   apiHost  / API_HOST    → panel URL
+#   apiKey   / API_KEY     → server token
+#   nodeID   / NODE_ID     → node ID
+#   nodeType / NODE_TYPE   → node type (optional)
+#   kernel   / KERNEL_TYPE → singbox (default) or xray
+#   domain   / DOMAIN      → TLS domain (enables auto_tls)
+#   certFile / CERT_FILE   → TLS cert path
+#   keyFile  / KEY_FILE    → TLS key path
+#   logLevel / LOG_LEVEL   → log level
+
+ENTRYPOINT ["vnode"]
+CMD ["-c", "/etc/vnode/config.yml"]

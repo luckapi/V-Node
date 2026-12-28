@@ -37,5 +37,6 @@ cmd/vnode-bench
 /vnode-linux-*
 /vctl-linux-*
 
-# Keep local README and project notes out of the public repository.
+# Keep project notes local; publish only the short README.
 /*.md
+!/README.md

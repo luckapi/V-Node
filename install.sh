@@ -10,7 +10,20 @@ NC='\033[0m'
 
 APP_NAME="vnode"
 INSTALL_ROOT="/etc/vnode"
-INSTALLER_DIR=$(dirname "${BASH_SOURCE[0]:-$0}")
+INSTALLER_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
+    INSTALLER_DIR=$(dirname "${BASH_SOURCE[0]}")
+fi
+LEGACY_ROOT=/etc/xboard-node
+LEGACY_ACTIVE=0
+LEGACY_ENABLED=0
+LOCK_DIR=""
+MIGRATING=0
+MIGRATION_DIR=""
+OLD_ACTIVE=0
+OLD_ENABLED=0
+BLOCKLIST_URL_DEFAULT=https://raw.githubusercontent.com/luckapi/V-Node/v1.0.0/rules/blockList
+BLOCKLIST_SHA256=c4f7c05ff59c9d4c6cd8d231cfcb50e34c1aa7a2b33e1b84fd55c5c0813c1910
 BACKUP_DIR="${INSTALL_ROOT}/backups"
 INSTALL_META="${INSTALL_ROOT}/install-meta.json"
 CONFIG_FILE="${INSTALL_ROOT}/config.yml"
@@ -87,7 +100,8 @@ load_health_port_from_config() {
     fi
     local parsed
     if [ -x "$CLI_PATH" ]; then
-        parsed=$("$CLI_PATH" config health-port --config "$cfg_path" 2>/dev/null)
+        parsed=$("$CLI_PATH" config health-port --config "$cfg_path" 2>/dev/null) || return 1
+        parsed=${parsed:-0}
     else
         parsed=$(grep -m1 'health_port:' "$cfg_path" 2>/dev/null | sed 's/.*health_port:[[:space:]]*//' | tr -cd '0-9')
     fi
@@ -103,11 +117,20 @@ load_health_port_from_config() {
 
 rollback_install() {
     log_warn "Rolling back installation"
+    if [ -f "$SERVICE_PATH" ]; then
+        service_stop >/dev/null 2>&1 || true
+        if [ "$OLD_ENABLED" -eq 0 ]; then service_disable >/dev/null 2>&1 || true; fi
+    fi
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
         if [ -f "$BACKUP_PATH/vnode" ]; then
             install -m 755 "$BACKUP_PATH/vnode" "$BINARY_PATH"
         else
             rm -f "$BINARY_PATH"
+        fi
+        if [ -f "$BACKUP_PATH/install.sh" ]; then
+            install -m 755 "$BACKUP_PATH/install.sh" "$INSTALLER_COPY_PATH"
+        else
+            rm -f "$INSTALLER_COPY_PATH"
         fi
         if [ -f "$BACKUP_PATH/config.yml" ]; then
             install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
@@ -153,7 +176,8 @@ rollback_install() {
     fi
     load_health_port_from_config "$CONFIG_FILE"
     service_manager_reload || true
-    if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
+    if [ "$SERVICE_EXISTED" -eq 1 ] && [ "$OLD_ENABLED" -eq 1 ]; then service_enable; fi
+    if [ "$SERVICE_EXISTED" -eq 1 ] && [ "$OLD_ACTIVE" -eq 1 ]; then
         if [ "$SERVICE_MANAGER" = "systemd" ]; then
             systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
         fi
@@ -163,26 +187,31 @@ rollback_install() {
             show_recent_logs
             return 1
         fi
-    else
-        service_disable >/dev/null 2>&1 || true
     fi
     log_warn "Rollback complete"
 }
 
-on_error() {
-    local exit_code=$?
-    local line_no=${1:-unknown}
-    if [ "$exit_code" -ne 0 ]; then
-        log_error "Install failed at line ${line_no} (exit=${exit_code})"
-        if [ -n "$BACKUP_PATH" ]; then
-            rollback_install || true
+finish_install() {
+    local rc=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if [ "$rc" -ne 0 ]; then
+        log_error "Installation failed (exit=$rc)"
+        if [ "$MIGRATING" = 1 ]; then
+            rollback_migration
+        elif [ -n "$BACKUP_PATH" ]; then
+            rollback_install
         fi
     fi
+    if [ -n "$MIGRATION_DIR" ] && [ -d "$MIGRATION_DIR" ]; then rm -rf "$MIGRATION_DIR"; fi
     cleanup_tmp
-    exit "$exit_code"
+    if [ -n "$LOCK_DIR" ]; then rmdir "$LOCK_DIR"; fi
+    exit "$rc"
 }
-trap 'on_error $LINENO' ERR
-trap cleanup_tmp EXIT
+trap finish_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 usage() {
     cat <<'HELP'
@@ -191,7 +220,8 @@ usage() {
 
   ACTIONS:
     install      Install or reconcile the configured deployment (default)
-    upgrade      Upgrade binary and restart service
+    upgrade      Upgrade V-Node (or migrate a detected XBNode on a clean host)
+    migrate      Copy the existing XBNode deployment; no panel credentials required
     uninstall    Remove installed service and binary (config kept unless --purge)
     status       Show current installation status
     help         Show this help
@@ -234,6 +264,7 @@ usage() {
   EXAMPLES:
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
     sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
+    sudo bash install.sh migrate
     sudo bash install.sh upgrade
     sudo bash install.sh uninstall --purge --yes
 
@@ -244,7 +275,7 @@ parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|upgrade|uninstall|status|help)
+            install|upgrade|migrate|uninstall|status|help)
                 ACTION="$1"
                 shift
                 ;;
@@ -514,7 +545,6 @@ deb_package_installed() {
 }
 
 install_debian_dependencies() {
-    DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
 
     local packages=()
     if ! command -v curl >/dev/null 2>&1; then
@@ -531,6 +561,7 @@ install_debian_dependencies() {
         return 0
     fi
 
+    DEBIAN_FRONTEND=noninteractive run_with_retry 10 3 apt-get update -qq
     if ! DEBIAN_FRONTEND=noninteractive run_with_retry 3 3 apt-get install -y "${packages[@]}"; then
         log_error "Failed to install required system packages: ${packages[*]}"
         log_warn "APT may have broken dependencies. Run the following commands, then retry the installer:"
@@ -541,7 +572,6 @@ install_debian_dependencies() {
 }
 
 install_alpine_dependencies() {
-    run_with_retry 5 3 apk update -q
 
     local packages=()
     if ! command -v curl >/dev/null 2>&1; then
@@ -675,6 +705,7 @@ select_binary_source() {
         echo "$BINARY_SOURCE"
         return
     fi
+    if [ -z "$INSTALLER_DIR" ]; then return 0; fi
     if [ -f "./vnode" ]; then
         echo "./vnode"
         return
@@ -726,9 +757,9 @@ stage_vctl() {
             exit 1
         fi
         local_src="$CLI_BINARY_SOURCE"
-    elif [ -f "./vctl" ]; then
+    elif [ -n "$INSTALLER_DIR" ] && [ -f "./vctl" ]; then
         local_src="./vctl"
-    elif [ -f "./vctl-linux-${ARCH}" ]; then
+    elif [ -n "$INSTALLER_DIR" ] && [ -f "./vctl-linux-${ARCH}" ]; then
         local_src="./vctl-linux-${ARCH}"
     fi
     if [ -n "$local_src" ]; then
@@ -814,15 +845,20 @@ stage_blocklist() {
     if [ "$USE_MANAGED_BLOCKLIST" != true ]; then
         return 0
     fi
-    if [ -f "$BLOCKLIST_FILE" ] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$BLOCKLIST_FILE"; then
+    if [ -s "$BLOCKLIST_FILE" ]; then
         return 0
     fi
-    local list_dir=$INSTALLER_DIR
-    if [ ! -s "$list_dir/rules/blockList" ]; then
-        log_error "Missing rules/blockList; use the V-Node package or specify --blocklist-url"
-        return 1
+    if [ -n "$INSTALLER_DIR" ] && [ -s "$INSTALLER_DIR/rules/blockList" ]; then
+        cp "$INSTALLER_DIR/rules/blockList" "$TMP_DIR/blockList"
+    else
+        log_step "Downloading default audit rules"
+        curl --proto '=https' -fsSL --connect-timeout 10 --max-time 45 --retry 2 \
+            --max-filesize 4194304 "$BLOCKLIST_URL_DEFAULT" -o "$TMP_DIR/blockList"
+        if ! printf '%s  %s\n' "$BLOCKLIST_SHA256" "$TMP_DIR/blockList" | sha256sum -c - >/dev/null; then
+            log_error "Audit rules checksum mismatch"
+            return 1
+        fi
     fi
-    cp "$list_dir/rules/blockList" "$TMP_DIR/blockList"
     if ! awk '
         { sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); }
         NF && $0 !~ /^[A-Za-z0-9_.:*\/-]+$/ { exit 1 }
@@ -910,6 +946,8 @@ EOF_WRAPPER
 
 backup_existing_state() {
     local pending
+    if service_is_active; then OLD_ACTIVE=1; fi
+    if service_is_enabled; then OLD_ENABLED=1; fi
     pending=$(mktemp -d "$BACKUP_DIR/$(date +%Y%m%d-%H%M%S).XXXXXX")
     if [ -x "$BINARY_PATH" ]; then
         cp "$BINARY_PATH" "$pending/vnode"
@@ -938,28 +976,21 @@ backup_existing_state() {
     else
         SERVICE_EXISTED=0
     fi
+    if [ -f "$INSTALLER_COPY_PATH" ]; then
+        cp "$INSTALLER_COPY_PATH" "$pending/install.sh"
+    fi
     BACKUP_PATH="$pending"
 }
 
 stop_existing_service() {
-    if [ -f "$SERVICE_PATH" ] || service_is_active; then
-        service_stop >/dev/null 2>&1 || true
+    if service_is_active; then
+        service_stop
+        if service_is_active; then log_error "Service still running"; return 1; fi
     fi
 }
 
-install_staged_files() {
-    stop_existing_service
+install_programs() {
     install -m 755 "$TMP_DIR/vnode" "$BINARY_PATH"
-    if [ -f "$TMP_DIR/blockList" ]; then
-        BLOCKLIST_WRITTEN=1
-        install -m 644 "$TMP_DIR/blockList" "$BLOCKLIST_FILE"
-    fi
-    install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
-    install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
-    install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"
-    if [ -f "$0" ] && [ "$(realpath "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
-        install -m 755 "$0" "$INSTALLER_COPY_PATH"
-    fi
     install -m 755 "$TMP_DIR/vctl" "$CLI_PATH"
     if [ "$SERVICE_MANAGER" = "openrc" ]; then
         install -m 755 "$TMP_DIR/vnode-run.sh" "$OPENRC_WRAPPER_PATH"
@@ -967,6 +998,21 @@ install_staged_files() {
     else
         install -m 644 "$TMP_DIR/service-${SERVICE_NAME}" "$SERVICE_PATH"
     fi
+}
+
+install_staged_files() {
+    stop_existing_service
+    if [ -f "$TMP_DIR/blockList" ]; then
+        BLOCKLIST_WRITTEN=1
+        install -m 644 "$TMP_DIR/blockList" "$BLOCKLIST_FILE"
+    fi
+    install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
+    install -m 600 "$TMP_DIR/credentials.env" "$CREDENTIALS_FILE"
+    install -m 644 "$TMP_DIR/install-meta.json" "$INSTALL_META"
+    if [ -n "$INSTALLER_DIR" ] && [ -f "$0" ] && [ "$(realpath "$0")" != "$(realpath "$INSTALLER_COPY_PATH" 2>/dev/null || echo "$INSTALLER_COPY_PATH")" ]; then
+        install -m 755 "$0" "$INSTALLER_COPY_PATH"
+    fi
+    install_programs
     service_manager_reload
     service_enable
 }
@@ -976,7 +1022,9 @@ wait_for_health() {
         return 1
     fi
     if [ "$HEALTH_ENABLED" -eq 0 ]; then
-        return 0
+        sleep 3
+        service_is_active
+        return
     fi
     local attempt=0
     local max_attempts=30
@@ -984,8 +1032,10 @@ wait_for_health() {
         if ! service_is_active; then
             return 1
         fi
-        if curl -fsS "http://127.0.0.1:${HEALTH_PORT}/healthz" >/dev/null 2>&1; then
-            return 0
+        if curl -fsS --noproxy "*" --max-time 2 "http://127.0.0.1:${HEALTH_PORT}/healthz" >/dev/null 2>&1; then
+            sleep 3
+            service_is_active && return 0
+            return 1
         fi
         sleep 1
         attempt=$((attempt + 1))
@@ -1032,20 +1082,276 @@ install_cli_alias() {
 
 check_layout() {
     local path
-    for path in "$INSTALL_ROOT" "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH" "$CONFIG_FILE" "$CREDENTIALS_FILE"; do
+    for path in "$INSTALL_ROOT" "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH" "$CONFIG_FILE" "$CREDENTIALS_FILE" "$BLOCKLIST_FILE" "$INSTALL_META" "$BACKUP_DIR" "$INSTALLER_COPY_PATH"; do
         if [ -L "$path" ]; then
             log_error "Refusing to modify symlink: $path"
             return 1
         fi
     done
-    if [ "$ACTION" != uninstall ] && [ ! -f "$INSTALL_META" ]; then
+    # A failed fresh setup may have left an empty directory.
+    if [[ "$ACTION" = upgrade || "$ACTION" = migrate ]] && [ -f "$LEGACY_ROOT/config.yml" ] && [ -d "$INSTALL_ROOT" ] && [ ! -f "$CONFIG_FILE" ]; then
+        rmdir "$INSTALL_ROOT" 2>/dev/null || true
+    fi
+    if [ "$ACTION" = upgrade ] && [ -f "$LEGACY_ROOT/config.yml" ] && [ ! -e "$INSTALL_ROOT" ]; then
+        ACTION=migrate
+    fi
+    if [ "$ACTION" = migrate ]; then
+        check_migration
+        return
+    fi
+    if [ "$ACTION" != uninstall ] && [ ! -f "$INSTALL_META" ] && [ ! -f "$CONFIG_FILE" ]; then
         for path in /etc/xboard-node /etc/systemd/system/xboard-node.service /etc/init.d/xboard-node /usr/local/bin/xboard-node /usr/local/bin/xbctl "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH"; do
             if [ -e "$path" ] || [ -L "$path" ]; then
-                log_error "Existing installation at $path; no automatic migration"
+                log_error "Existing installation at $path; use migrate for XBNode"
                 return 1
             fi
         done
     fi
+}
+
+legacy_service() (
+    SERVICE_NAME=xboard-node
+    if [ "$SERVICE_MANAGER" = systemd ]; then SERVICE_NAME=xboard-node.service; fi
+    "service_$1"
+)
+
+check_migration() {
+    if [ ! -s "$LEGACY_ROOT/config.yml" ] || [ -L "$LEGACY_ROOT" ]; then
+        log_error "Expected a real XBNode directory with config.yml"
+        return 1
+    fi
+    if [ -n "$PANEL_URL$TOKEN$NODE_ID$MACHINE_ID" ]; then
+        log_error "Migration reuses the existing bindings; omit registration arguments"
+        return 1
+    fi
+    local path
+    for path in "$INSTALL_ROOT" "$CLI_PATH" "$BINARY_PATH" "$SERVICE_PATH"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            log_error "Refusing migration over $path"
+            return 1
+        fi
+    done
+}
+
+ensure_migration_yaml() {
+    if python3 -I -c 'import yaml' >/dev/null 2>&1; then return 0; fi
+    case "$OS" in
+        alpine) apk add --no-cache python3 py3-yaml ;;
+        debian|ubuntu) apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-yaml ;;
+        centos|rhel|rocky|almalinux|fedora)
+            if command -v dnf >/dev/null; then dnf install -y python3 python3-pyyaml
+            else yum install -y python3 python3-pyyaml; fi ;;
+    esac
+    python3 -I -c 'import yaml' || { log_error "Migration requires Python 3 and PyYAML"; return 1; }
+}
+
+# Read the same snapshot again after stopping XBNode; never enroll a second identity.
+migration_config() {
+    python3 -I - "$LEGACY_ROOT" "$INSTALL_ROOT" "$1" "$TMP_DIR" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import yaml
+
+old, dest, stage, tmp = map(Path, sys.argv[1:])
+apply = stage != Path("check")
+
+
+def migrate():
+    source = old / "config.yml"
+    if source.is_symlink():
+        sys.exit("Refusing linked XBNode configuration")
+    raw = source.read_text(encoding="utf-8")
+    data = yaml.safe_load(raw)
+    if not isinstance(data, dict) or not data:
+        sys.exit("Invalid XBNode configuration")
+    instances = data.get("instances") or [data]
+    base = data.get("kernel") or {}
+    creds = old / "credentials.env"
+    env = set()
+    if creds.is_file() and not creds.is_symlink():
+        env = {line.split("=", 1)[0].strip() for line in creds.read_text().splitlines()
+               if "=" in line and line.split("=", 1)[1].strip()}
+    custom = set()
+    needs_rules = False
+    defaults = []
+    for inst in instances:
+        panel = inst.get("panel") or data.get("panel") or {}
+        machine = inst.get("machine") or {}
+        for item in (panel, machine):
+            key = item.get("token_env")
+            if key and key not in env:
+                sys.exit("Missing instance credential in credentials.env")
+        kernel = inst.get("kernel") or {}
+        policy = kernel.get("blocklist") or base.get("blocklist")
+        if policy is None and not (panel.get("bearer_token") or panel.get("vxxpn") or inst.get("standalone")):
+            defaults.append(inst)
+            needs_rules = True
+        elif policy and policy.get("enabled", True) and policy.get("path") in (
+                "blockList", "./blockList", str(old / "blockList"), str(dest / "blockList")):
+            needs_rules = True
+        for sec in [base, kernel] + [n.get("kernel") or {} for n in inst.get("nodes") or []]:
+            if sec.get("custom_config"):
+                custom.add(sec["custom_config"])
+
+    port = int(instances[0].get("health_port") or 0)
+    if port < 0 or port > 65535:
+        sys.exit("Invalid XBNode health port")
+    plan = "%d %d" % (port, needs_rules)
+    if not apply:
+        print(plan)
+        return
+    if (tmp / "plan").read_text().strip() != plan:
+        sys.exit("Configuration changed during migration; retry")
+
+    # Copy closed databases, hidden registration files and per-instance directories.
+    for entry in old.iterdir():
+        if entry.name in ("backups", "install.sh", "xboard-node-run.sh") or entry.name.startswith(("backup-dns-", "backup-googledns-")):
+            continue
+        target = stage / entry.name
+        if entry.is_symlink():
+            sys.exit("Linked files in XBNode root require manual migration")
+        if entry.is_dir():
+            shutil.copytree(entry, target, symlinks=True)
+        elif entry.is_file():
+            shutil.copy2(entry, target)
+        else:
+            sys.exit("Unexpected file type in XBNode root")
+
+    # Edit scalar spans only. Preserve comments, quoting, IDs, tokens and unrelated fields.
+    paths = {"config_dir", "geo_data_dir", "custom_config", "path", "cert_file", "key_file",
+             "cert_dir", "certificate_path", "key_path", "initial_path", "output"}
+    def rewrite(text, add_defaults=False):
+        tree = yaml.compose(text)
+        edits = {}
+        def walk(node):
+            if isinstance(node, yaml.SequenceNode):
+                for child in node.value:
+                    walk(child)
+            elif isinstance(node, yaml.MappingNode):
+                for key, value in node.value:
+                    if key.value in paths and isinstance(value, yaml.ScalarNode) and (
+                            value.value == str(old) or value.value.startswith(str(old) + "/")):
+                        edits[value.start_mark.index, value.end_mark.index] = json.dumps(
+                            str(dest) + value.value[len(str(old)):])
+                    walk(value)
+        walk(tree)
+        if add_defaults and defaults:
+            nodes = dict((k.value, v) for k, v in tree.value)
+            entries = nodes["instances"].value if data.get("instances") else [tree]
+            for obj, entry in zip(instances, entries):
+                if not any(obj is item for item in defaults):
+                    continue
+                keys = {k.value: v for k, v in entry.value}
+                parent = keys.get("kernel", entry)
+                if not isinstance(parent, yaml.MappingNode) or any(k.value == "blocklist" for k, v in parent.value):
+                    sys.exit("Ambiguous kernel policy; please configure blocklist explicitly")
+                line = 'blocklist: {enabled: true, path: ' + json.dumps(str(dest / "blockList")) + '}'
+                if parent is entry:
+                    line = "kernel: {" + line + "}"
+                if parent.flow_style:
+                    i = parent.start_mark.index + 1
+                    edits[i, i] = line + (", " if parent.value else "")
+                else:
+                    mark = parent.value[0][0].start_mark
+                    edits[mark.index, mark.index] = line + "\n" + " " * mark.column
+        for (start, end), value in sorted(edits.items(), reverse=True):
+            text = text[:start] + value + text[end:]
+        yaml.safe_load(text)
+        return text
+
+    converted = rewrite(raw, True)
+    (stage / "config.yml").write_text(converted, encoding="utf-8")
+    for key in custom:
+        file = Path(os.path.abspath(old / key))
+        if old not in file.parents:
+            if not file.is_file():
+                sys.exit("Missing external kernel configuration")
+            continue
+        local = stage.resolve() / file.relative_to(old)
+        if local.resolve() != local or not local.is_file():
+            sys.exit("Missing or linked custom kernel configuration")
+        text = local.read_text(encoding="utf-8")
+        if str(old) in text:
+            local.write_text(rewrite(text), encoding="utf-8")
+    if needs_rules:
+        rules = stage / "blockList"
+        if not rules.is_file() or not rules.stat().st_size:
+            shutil.copyfile(tmp / "blockList", rules)
+    meta = stage / "install-meta.json"
+    if meta.is_file():
+        info = json.loads(meta.read_text())
+        info["version"] = (tmp / "version").read_text().strip()
+        meta.write_text(json.dumps(info) + "\n")
+
+
+try:
+    migrate()
+except Exception as exc:
+    sys.exit("XBNode migration failed (%s); check config, disk and permissions" % type(exc).__name__)
+PY
+}
+
+rollback_migration() {
+    log_warn "Rolling back XBNode migration"
+    if [ -f "$SERVICE_PATH" ]; then
+        service_stop >/dev/null 2>&1 || true
+        service_disable >/dev/null 2>&1 || true
+        if service_is_active; then
+            log_error "V-Node still running; not starting a second instance"
+            return 1
+        fi
+        rm -f "$SERVICE_PATH"
+        service_manager_reload
+    fi
+    rm -f "$BINARY_PATH" "$CLI_PATH"
+    if [ -d "$INSTALL_ROOT" ]; then
+        local failed
+        failed=$(mktemp -d "$INSTALL_ROOT.failed.XXXXXX") || return 1
+        mv "$INSTALL_ROOT" "$failed/state" || return 1
+        log_warn "Failed deployment saved under $failed/state"
+    fi
+    if [ "$LEGACY_ENABLED" = 1 ]; then legacy_service enable || log_error "Failed to restore autostart"; fi
+    if [ "$LEGACY_ACTIVE" = 1 ]; then
+        legacy_service start && legacy_service is_active || log_error "Failed to restart XBNode"
+    fi
+}
+
+perform_migration() {
+    ensure_migration_yaml
+    TMP_DIR=$(mktemp -d)
+    stage_binary
+    stage_vctl
+    "$TMP_DIR/vnode" -v | awk '{print $2}' > "$TMP_DIR/version"
+    migration_config check > "$TMP_DIR/plan"
+    local rules
+    read -r HEALTH_PORT rules < "$TMP_DIR/plan"
+    if [ "$HEALTH_PORT" = 0 ]; then HEALTH_ENABLED=0; fi
+    if [ "$rules" = 1 ] && [ ! -s "$LEGACY_ROOT/blockList" ]; then stage_blocklist; fi
+    if [ "$SERVICE_MANAGER" = openrc ]; then render_openrc_wrapper; fi
+    render_service
+    check_migration
+    if service_is_active; then log_error "V-Node already running"; return 1; fi
+    if legacy_service is_active; then LEGACY_ACTIVE=1; fi
+    if legacy_service is_enabled; then LEGACY_ENABLED=1; fi
+    MIGRATION_DIR=$(mktemp -d "$INSTALL_ROOT.migrate.XXXXXX")
+    MIGRATING=1
+    if [ "$LEGACY_ENABLED" = 1 ]; then legacy_service disable; fi
+    if [ "$LEGACY_ACTIVE" = 1 ]; then legacy_service stop; fi
+    if legacy_service is_active; then log_error "XBNode still running"; return 1; fi
+    migration_config "$MIGRATION_DIR"
+    mkdir -p "$MIGRATION_DIR/backups"
+    mv "$MIGRATION_DIR" "$INSTALL_ROOT"
+    MIGRATION_DIR=""
+    install_programs
+    service_manager_reload
+    service_enable
+    start_service
+    MIGRATING=0
+    install_cli_alias
+    log_info "Migration complete; use vctl. XBNode retained at $LEGACY_ROOT. Do not run both services."
 }
 
 perform_install() {
@@ -1093,15 +1399,11 @@ perform_upgrade() {
     fi
     render_service
     backup_existing_state
-    install -m 755 "$TMP_DIR/vnode" "$BINARY_PATH"
-    install -m 755 "$TMP_DIR/vctl" "$CLI_PATH"
-    if [ "$SERVICE_MANAGER" = "openrc" ]; then
-        install -m 755 "$TMP_DIR/vnode-run.sh" "$OPENRC_WRAPPER_PATH"
-        install -m 755 "$TMP_DIR/service-${SERVICE_NAME}" "$SERVICE_PATH"
-    else
-        install -m 644 "$TMP_DIR/service-${SERVICE_NAME}" "$SERVICE_PATH"
-    fi
+    stop_existing_service
+    install_programs
     service_manager_reload
+    load_health_port_from_config "$CONFIG_FILE"
+    service_enable
     service_restart
     if ! wait_for_health; then
         log_error "Upgrade health check failed"
@@ -1188,6 +1490,12 @@ main() {
     esac
 
     check_root
+    umask 077
+    if ! mkdir /run/vnode-installer.lock; then
+        log_error "Installer lock exists; check for another installation"
+        exit 1
+    fi
+    LOCK_DIR=/run/vnode-installer.lock
     detect_arch
     detect_os
     configure_service_manager
@@ -1198,6 +1506,9 @@ main() {
     case "$ACTION" in
         install)
             perform_install
+            ;;
+        migrate)
+            perform_migration
             ;;
         upgrade)
             perform_upgrade

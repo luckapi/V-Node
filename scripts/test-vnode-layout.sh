@@ -39,6 +39,11 @@ install_cli_alias
 test ! -L "$root/xbctl"
 test "$(cat "$root/xboard-node")" = old
 service_manager_reload() { :; }
+service_stop() { :; }
+service_disable() { :; }
+service_is_active() { return 1; }
+service_is_enabled() { return 1; }
+INSTALLER_COPY_PATH=$root/install.sh
 service_restart() { :; }
 wait_for_health() { :; }
 for path in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH"; do
